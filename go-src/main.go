@@ -21,11 +21,8 @@ import (
 	"sort"
 	"strings"
 	"sync"
-	"syscall"
 	"time"
-	"unsafe"
 
-	webview2 "github.com/jchv/go-webview2"
 	"gopkg.in/yaml.v3"
 )
 
@@ -181,40 +178,6 @@ type StartReq struct {
 	Title       string `json:"title"`
 	EnableTrace bool   `json:"enable_trace"`
 	EnableAI    bool   `json:"enable_ai"`
-}
-
-func findMihomoBin() string {
-	if v := strings.TrimSpace(os.Getenv("MIHOMO_BIN")); v != "" {
-		if _, err := os.Stat(v); err == nil {
-			return v
-		}
-	}
-	candidates := []string{
-		filepath.Join(binDir, "mihomo.exe"),
-		`C:\Program Files\Mihomo Party\Clash Party\resources\sidecar\mihomo.exe`,
-		`C:\Program Files\Mihomo Party\Clash Party\resources\sidecar\mihomo-alpha.exe`,
-		`C:\Program Files\Clash Verge\verge-mihomo.exe`,
-		`C:\Program Files\Clash Verge\verge-mihomo-alpha.exe`,
-	}
-	for _, p := range candidates {
-		if _, err := os.Stat(p); err == nil {
-			return p
-		}
-	}
-	return ""
-}
-
-func findNexttraceBin() string {
-	if v := strings.TrimSpace(os.Getenv("NEXTTRACE_BIN")); v != "" {
-		if _, err := os.Stat(v); err == nil {
-			return v
-		}
-	}
-	p := filepath.Join(binDir, "nexttrace.exe")
-	if _, err := os.Stat(p); err == nil {
-		return p
-	}
-	return ""
 }
 
 func isInfoNode(name string) bool {
@@ -534,124 +497,6 @@ func testSingleNode(item nodeItem, enableAI bool) NodeResult {
 	}
 }
 
-var (
-	iphlpapiDLL     = syscall.NewLazyDLL("iphlpapi.dll")
-	procIcmpCreate  = iphlpapiDLL.NewProc("IcmpCreateFile")
-	procIcmpClose   = iphlpapiDLL.NewProc("IcmpCloseHandle")
-	procIcmpSend    = iphlpapiDLL.NewProc("IcmpSendEcho")
-	icmpConcurrency = make(chan struct{}, 256)
-)
-
-type ipOptionInformation struct {
-	Ttl         uint8
-	Tos         uint8
-	Flags       uint8
-	OptionsSize uint8
-	_           uint32
-	OptionsData uintptr
-}
-
-type icmpEchoReply struct {
-	Address       uint32
-	Status        uint32
-	RoundTripTime uint32
-	DataSize      uint16
-	Reserved      uint16
-	Data          uintptr
-	Options       ipOptionInformation
-}
-
-func probeSingleHop(dstIP net.IP, ttl int, timeoutMs uint32) (string, *int, bool) {
-	icmpConcurrency <- struct{}{}
-	defer func() { <-icmpConcurrency }()
-
-	h, _, _ := procIcmpCreate.Call()
-	if h == 0 || h == ^uintptr(0) {
-		return "*", nil, false
-	}
-	defer procIcmpClose.Call(h)
-
-	ip4 := dstIP.To4()
-	if ip4 == nil {
-		return "*", nil, false
-	}
-	dstAddr := uint32(ip4[0]) | uint32(ip4[1])<<8 | uint32(ip4[2])<<16 | uint32(ip4[3])<<24
-	payload := []byte("clash-bench-ping-probe-01234567")
-	opts := ipOptionInformation{Ttl: uint8(ttl)}
-	replyBuf := make([]byte, unsafe.Sizeof(icmpEchoReply{})+uintptr(len(payload))+64)
-
-	ret, _, _ := procIcmpSend.Call(
-		h,
-		uintptr(dstAddr),
-		uintptr(unsafe.Pointer(&payload[0])),
-		uintptr(len(payload)),
-		uintptr(unsafe.Pointer(&opts)),
-		uintptr(unsafe.Pointer(&replyBuf[0])),
-		uintptr(len(replyBuf)),
-		uintptr(timeoutMs),
-	)
-	if ret == 0 {
-		return "*", nil, false
-	}
-	rep := (*icmpEchoReply)(unsafe.Pointer(&replyBuf[0]))
-	// 0 = IP_SUCCESS, 11013 = IP_TTL_EXPIRED_TRANSIT
-	if rep.Status != 0 && rep.Status != 11013 {
-		return "*", nil, false
-	}
-	a := rep.Address
-	hopIP := fmt.Sprintf("%d.%d.%d.%d", byte(a), byte(a>>8), byte(a>>16), byte(a>>24))
-	ms := int(rep.RoundTripTime)
-	if ms == 0 {
-		ms = 1
-	}
-	reached := (rep.Status == 0) || (hopIP == ip4.String())
-	return hopIP, &ms, reached
-}
-
-func runTracert(ip string) []Hop {
-	dstIP := net.ParseIP(ip)
-	if dstIP == nil || dstIP.To4() == nil {
-		return nil
-	}
-	const maxHops = 18
-	type hopRes struct {
-		ip      string
-		ms      *int
-		reached bool
-	}
-	raw := make([]hopRes, maxHops)
-	var wg sync.WaitGroup
-	for ttl := 1; ttl <= maxHops; ttl++ {
-		wg.Add(1)
-		go func(t int) {
-			defer wg.Done()
-			hip, hms, reached := probeSingleHop(dstIP, t, 850)
-			raw[t-1] = hopRes{ip: hip, ms: hms, reached: reached}
-		}(ttl)
-	}
-	wg.Wait()
-
-	// Trim at first hop that reached destination, or trim trailing '*'
-	lastIdx := maxHops - 1
-	for i := 0; i < maxHops; i++ {
-		if raw[i].reached {
-			lastIdx = i
-			break
-		}
-	}
-	for lastIdx >= 0 && raw[lastIdx].ip == "*" {
-		lastIdx--
-	}
-	if lastIdx < 0 {
-		return nil
-	}
-	hops := make([]Hop, 0, lastIdx+1)
-	for i := 0; i <= lastIdx; i++ {
-		hops = append(hops, Hop{Hop: i + 1, IP: raw[i].ip, MS: raw[i].ms})
-	}
-	return hops
-}
-
 func ensureIPApi(ips []string) {
 	seen := map[string]bool{}
 	var missing []string
@@ -703,10 +548,6 @@ func ensureIPApi(ips []string) {
 			time.Sleep(1500 * time.Millisecond)
 		}
 	}
-}
-
-func hideWindow(cmd *exec.Cmd) {
-	cmd.SysProcAttr = &syscall.SysProcAttr{HideWindow: true}
 }
 
 func isChinaBackboneIP(ip string) bool {
@@ -1074,8 +915,12 @@ func runBenchmarkTask(taskID, title, filename, yamlText string, enableTrace, ena
 	startedAt := t0.Format("2006-01-02 15:04:05")
 	var tmpCfg string
 	var cmd *exec.Cmd
+	var mihomoProc *os.Process
 
 	defer func() {
+		if mihomoProc != nil {
+			untrackChild(mihomoProc)
+		}
 		if cmd != nil && cmd.Process != nil {
 			_ = cmd.Process.Kill()
 			_, _ = cmd.Process.Wait()
@@ -1096,7 +941,7 @@ func runBenchmarkTask(taskID, title, filename, yamlText string, enableTrace, ena
 
 	mihomoBin := findMihomoBin()
 	if mihomoBin == "" {
-		fail(fmt.Errorf("未找到 mihomo.exe，请将 mihomo.exe 放入 bin/ 目录或安装 Mihomo Party / Clash Verge"))
+		fail(fmt.Errorf("未找到 mihomo 内核，请将 mihomo%s 放入 %s 目录、设置 MIHOMO_BIN 环境变量，或安装 Clash Party / Clash Verge", exeSuffix, binDir))
 		return
 	}
 
@@ -1223,6 +1068,8 @@ func runBenchmarkTask(taskID, title, filename, yamlText string, enableTrace, ena
 		fail(fmt.Errorf("启动 mihomo 失败：%w", err))
 		return
 	}
+	mihomoProc = cmd.Process
+	trackChild(mihomoProc)
 
 	ready := false
 	chkClient := &http.Client{Timeout: time.Second, Transport: &http.Transport{Proxy: nil}}
@@ -1766,7 +1613,7 @@ func handleAPI(w http.ResponseWriter, r *http.Request) {
 	}
 
 	if path == "/api/open-dir" && r.Method == http.MethodPost {
-		_ = exec.Command("explorer", reportsDir).Start()
+		openPath(reportsDir)
 		writeJSON(w, 200, map[string]bool{"ok": true})
 		return
 	}
@@ -1908,40 +1755,20 @@ func handleAPI(w http.ResponseWriter, r *http.Request) {
 	writeJSON(w, 404, map[string]string{"error": "Not found"})
 }
 
-func openBrowser(targetURL string) {
-	_ = exec.Command("rundll32", "url.dll,FileProtocolHandler", targetURL).Start()
-}
-
-func enableHighDPI() {
-	user32 := syscall.NewLazyDLL("user32.dll")
-	if proc := user32.NewProc("SetProcessDpiAwarenessContext"); proc.Find() == nil {
-		// DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2 = -4
-		_, _, _ = proc.Call(^uintptr(3))
-		return
-	}
-	if proc := user32.NewProc("SetProcessDPIAware"); proc.Find() == nil {
-		_, _, _ = proc.Call()
-	}
-}
-
 func main() {
 	enableHighDPI()
 	webMode := flag.Bool("web", false, "Run in browser/web mode instead of desktop window")
 	port := flag.Int("port", 0, "HTTP listen port (0 = auto in desktop mode, 18080 in web mode)")
 	flag.Parse()
 
-	exePath, err := os.Executable()
-	if err == nil {
-		appDir = filepath.Dir(exePath)
-	} else {
-		appDir, _ = os.Getwd()
-	}
+	appDir = resolveAppDir()
 	reportsDir = filepath.Join(appDir, "reports")
 	runtimeDir = filepath.Join(appDir, "runtime")
 	binDir = filepath.Join(appDir, "bin")
 	_ = os.MkdirAll(reportsDir, 0755)
 	_ = os.MkdirAll(runtimeDir, 0755)
 	_ = os.MkdirAll(binDir, 0755)
+	removeTempConfigs()
 
 	listenPort := *port
 	if *webMode && listenPort == 0 {
@@ -1969,30 +1796,9 @@ func main() {
 		return
 	}
 
-	// Desktop App mode: run embedded HTTP server in background and open native WebView2 window
+	// Desktop App mode: run embedded HTTP server in background and open a native window
 	go func() {
 		_ = http.Serve(ln, mux)
 	}()
-
-	w := webview2.NewWithOptions(webview2.WebViewOptions{
-		Debug:     false,
-		AutoFocus: true,
-		WindowOptions: webview2.WindowOptions{
-			Title:  "Clash 订阅测速与路由分析台",
-			Width:  1240,
-			Height: 820,
-			IconId: 2,
-			Center: true,
-		},
-	})
-	if w == nil {
-		// Fallback to browser if WebView2 runtime is missing on an older Windows machine
-		openBrowser(urlStr)
-		select {}
-	}
-	defer w.Destroy()
-	w.SetSize(1240, 820, webview2.HintNone)
-	w.Navigate(urlStr)
-	w.Run()
+	runDesktop(urlStr)
 }
-
