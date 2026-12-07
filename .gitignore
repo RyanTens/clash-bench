@@ -1,0 +1,21 @@
+# Built binaries & bundled tools (distributed via GitHub Releases)
+clash-bench.exe
+*.exe
+*.syso
+*.zip
+bin/
+
+# Runtime & generated reports (never commit personal test outputs)
+reports/
+runtime/
+*.WebView2/
+
+# Legacy prototype scripts
+server.py
+start.bat
+
+# OS / Editor
+.DS_Store
+Thumbs.db
+.vscode/
+.idea/
