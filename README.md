@@ -1,6 +1,6 @@
 # Clash Bench
 
-Windows 本地运行的 **Clash / Mihomo 订阅节点极速测速、AI 解锁核验与物理出海路由分析桌面工具**（纯 Go + Windows 原生 WebView2，免 Python、无黑框、单文件脱敏 HTML 报告）。
+Windows / macOS 本地运行的 **Clash / Mihomo 订阅节点极速测速、AI 解锁核验与物理出海路由分析桌面工具**（纯 Go，Windows 用原生 WebView2 窗口，macOS 用浏览器界面；免 Python、单文件脱敏 HTML 报告）。
 
 ## 核心特性
 
@@ -19,6 +19,32 @@ Windows 本地运行的 **Clash / Mihomo 订阅节点极速测速、AI 解锁核
 前往右侧 **[Releases](https://github.com/RyanTens/clash-bench/releases)** 下载最新版 `clash-bench-win64.zip`，解压后直接双击 `clash-bench.exe` 即可运行（已内置 `mihomo.exe` 与 `nexttrace.exe`）。
 
 > 如需改用本地浏览器模式，可在命令行运行：`clash-bench.exe -web -port 18080`
+
+## macOS 使用
+
+macOS 版是原生 `.app`（WKWebView 窗口，Apple Silicon / Intel 通用二进制，macOS 13+），支持菜单栏、⌘C/⌘V 粘贴订阅、⌘Q 退出（会自动结束隔离内核并清理临时配置）。
+
+### 打包 `.app`
+
+需要 Go 1.23+（`brew install go`）和 Xcode 命令行工具（`xcode-select --install`）：
+
+```bash
+scripts/build-macos.sh          # 产物：dist/Clash Bench.app 与 dist/clash-bench-macos.dmg
+open dist/clash-bench-macos.dmg  # 把 Clash Bench 拖到 Applications 即完成安装
+```
+
+- 若仓库根目录 `bin/` 下放了 `mihomo` / `nexttrace` 可执行文件，会一并打包进 `.app`。
+- 包为 ad-hoc 签名，未经 Apple 公证：在别的 Mac 上首次打开若提示「无法验证开发者」，请右键 →「打开」，或执行 `xattr -dr com.apple.quarantine "/Applications/Clash Bench.app"`。
+
+### mihomo 内核查找顺序
+
+环境变量 `MIHOMO_BIN` → `.app` 内置 / 程序同级 `bin/mihomo` → 已安装的 Clash Verge、Clash Party / Mihomo Party 自带内核 → Homebrew（`brew install mihomo`）→ `$PATH`。可选 `brew install nexttrace` 用于国内骨干网地理标注。
+
+### 其他说明
+
+- 路由追踪使用 macOS 允许普通用户使用的 ICMP 数据报 socket，同样 18 跳全并发，**无需 sudo**。
+- `.app` 的报告与运行数据保存在 `~/Library/Application Support/clash-bench/`（界面中「打开文件夹」可直达）；报告「另存为」会保存到「下载」文件夹。
+- 也可以只编译命令行版本：`cd go-src && go build -o ../clash-bench . && ../clash-bench`（同样打开原生窗口）；加 `-web -port 18080` 则改用浏览器界面。没有 cgo（`CGO_ENABLED=0`）时会自动退回浏览器界面。
 
 ## 从源码编译（Windows amd64）
 

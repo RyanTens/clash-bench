@@ -1,5 +1,7 @@
 # Built binaries & bundled tools (distributed via GitHub Releases)
 clash-bench.exe
+/clash-bench
+dist/
 *.exe
 *.syso
 *.zip
